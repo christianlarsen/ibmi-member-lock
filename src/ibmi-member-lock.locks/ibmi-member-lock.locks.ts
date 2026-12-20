@@ -60,9 +60,11 @@ export async function reconcileLocks() {
 
     const openMembers = getOpenMembers();
 
-    // Lock manager not installed or not running: no requests (each would wait for its timeout);
-    // the members are edited without a lock, and it's checked again on each heartbeat
-    if (openMembers.size > 0 && !await isLockManagerRunning(connection)) {
+    // Lock manager known not to be installed or running: no requests (each would wait for its
+    // timeout); the members are edited without a lock, and it's checked again on each heartbeat.
+    // When its state isn't known (e.g. a new connection), LOCK is sent straight away, the quickest
+    // way to lock a member just opened, and the state is only checked if it fails.
+    if (openMembers.size > 0 && isLockManagerKnownDown() && !await isLockManagerRunning(connection)) {
         for (const [key, member] of openMembers) {
             const memberLock = ExtensionState.locks.get(key);
             if (!memberLock) {
@@ -84,6 +86,11 @@ export async function reconcileLocks() {
     for (const [key, member] of openMembers) {
         const memberLock = ExtensionState.locks.get(key);
         if (!memberLock || memberLock.state === 'error') {
+            if (isLockManagerKnownDown()) {
+                // A LOCK just now found it isn't running: the rest aren't asked for
+                ExtensionState.locks.set(key, { member, state: 'error', saving: false });
+                continue;
+            };
             await lockMember(connection, member);
         };
     };
@@ -102,11 +109,16 @@ export async function reconcileLocks() {
     updateStatusBar();
 };
 
+/** The last check found the lock manager not installed or not running. */
+function isLockManagerKnownDown(): boolean {
+    return ExtensionState.lockManagerStatus !== undefined && ExtensionState.lockManagerStatus !== 'running';
+};
+
 /**
- * Whether the lock manager is installed and running, checked on the IBM i only when not known
- * (new connection, or a request that failed). If not, tells the user once per connection, with
- * a button to install or start it. If the check itself fails (e.g. no authority to see the
- * locks), it's assumed to be running and the requests tell.
+ * Whether the lock manager is installed and running, checked on the IBM i (unless already known
+ * to be running). If not, tells the user once per connection, with a button to install or start
+ * it. If the check itself fails (e.g. no authority to see the locks), it's taken as running and
+ * the requests tell.
  */
 async function isLockManagerRunning(connection: MinimalIBMiConnection): Promise<boolean> {
     if (ExtensionState.lockManagerStatus === 'running') {
@@ -172,8 +184,12 @@ async function lockMember(connection: MinimalIBMiConnection, member: MemberRef) 
 
         default:
             ExtensionState.locks.set(member.key, { member, state: 'error', saving: false });
-            // Maybe it stopped: check it again before the next request
+            // Not installed or not running? Then the user is told so (with Install or Start)
             ExtensionState.lockManagerStatus = undefined;
+            if (!await isLockManagerRunning(connection)) {
+                break;
+            };
+            // Running, but not answering
             if (!ExtensionState.lockManagerWarned) {
                 ExtensionState.lockManagerWarned = true;
                 vscode.window.showWarningMessage(

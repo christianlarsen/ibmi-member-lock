@@ -12,10 +12,10 @@ Locking the member from the connection's own server job isn't enough: if the net
 
 - **On the IBM i**, a lock manager job (`LOCKMGR`, CL) holds the locks (`ALCOBJ ... *EXCLRD`) and keeps a table of who has what. It talks to VS Code through two data queues.
 - **In VS Code**, this extension asks the lock manager to lock a member when it's opened in a tab, and to release it when the last tab is closed.
-- A **heartbeat** every 30 s keeps the locks. If a VS Code disappears (network cut, crash), the lock manager releases its locks after 150 s.
+- A **heartbeat** every 30 s keeps the locks. If a VS Code disappears (network cut, crash, or a window closed before its locks could be released), the lock manager releases its locks after about 2–3 minutes.
 - **Saving**: no lock level stops SEU and still lets Code for IBM i write the member, so the extension releases the lock just before saving and takes it again right after.
 - If someone else has the member, it's opened **read only**, with a message saying who has it and since when (in your local time). Its **Retry** button locks the member and makes it editable once it's free.
-- If the lock manager doesn't answer, the extension warns once and members can be edited without a lock.
+- If the lock manager isn't installed or isn't running, the extension says so, offers to install or start it, and members can be edited without a lock meanwhile.
 
 The status bar shows the open members by state: `$(lock)` locked, `$(eye)` read only, `$(warning)` not locked. Clicking it opens the log.
 
