@@ -1,0 +1,49 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="hexGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#00B4D8;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#0077B6;stop-opacity:1" />
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="rgba(0,0,0,0.3)"/>
+    </filter>
+  </defs>
+
+  <!-- Hexagonal background (same as dspf-edit) -->
+  <path d="M256 32 L422 128 L422 384 L256 480 L90 384 L90 128 Z"
+        fill="url(#hexGradient)" filter="url(#shadow)" stroke="none"/>
+
+  <!-- Server tower -->
+  <rect x="150" y="108" width="150" height="250" rx="14" ry="14" fill="white"/>
+  <!-- Drive bays -->
+  <g fill="#0077B6" opacity="0.7">
+    <rect x="172" y="134" width="106" height="16" rx="3"/>
+    <rect x="172" y="164" width="106" height="16" rx="3"/>
+    <rect x="172" y="194" width="106" height="16" rx="3"/>
+  </g>
+  <!-- Power light and vents -->
+  <circle cx="186" cy="246" r="8" fill="#00B4D8"/>
+  <g stroke="#0077B6" stroke-width="5" stroke-linecap="round" opacity="0.5">
+    <line x1="172" y1="290" x2="240" y2="290"/>
+    <line x1="172" y1="310" x2="240" y2="310"/>
+    <line x1="172" y1="330" x2="240" y2="330"/>
+  </g>
+
+  <!-- Padlock, overlapping the tower -->
+  <g>
+    <!-- Shackle -->
+    <path d="M286 262 L286 236 A44 44 0 0 1 374 236 L374 262"
+          fill="none" stroke="#0582B9" stroke-width="34" stroke-linecap="round"/>
+    <path d="M286 262 L286 236 A44 44 0 0 1 374 236 L374 262"
+          fill="none" stroke="white" stroke-width="20" stroke-linecap="round"/>
+    <!-- Body, with a ring in the background colour to separate it from the tower -->
+    <rect x="256" y="256" width="148" height="114" rx="16" ry="16" fill="white" stroke="#0582B9" stroke-width="10"/>
+    <!-- Keyhole -->
+    <circle cx="330" cy="302" r="14" fill="#0077B6"/>
+    <rect x="323" y="306" width="14" height="34" rx="5" fill="#0077B6"/>
+  </g>
+
+  <!-- Label -->
+  <text x="256" y="430" text-anchor="middle"
+        font-family="Helvetica, Arial, sans-serif" font-weight="bold" font-size="40" fill="white">MBR LOCK</text>
+</svg>

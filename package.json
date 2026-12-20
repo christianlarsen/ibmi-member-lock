@@ -1,0 +1,94 @@
+{
+  "name": "ibmi-member-lock",
+  "displayName": "IBM i Member Lock",
+  "description": "Locks IBM i source members while they are edited with Code for IBM i, through a lock manager job on the IBM i.",
+  "icon": "assets/ibmi_member_lock_icon.png",
+  "author": {
+    "name": "Christian Larsen",
+    "url": "https://www.linkedin.com/in/christianlarsenvalverde/"
+  },
+  "publisher": "ChristianLarsen",
+  "version": "0.1.0",
+  "preview": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/christianlarsen/ibmi-member-lock"
+  },
+  "bugs": {
+    "url": "https://github.com/christianlarsen/ibmi-member-lock/issues"
+  },
+  "homepage": "https://github.com/christianlarsen/ibmi-member-lock#readme",
+  "keywords": [
+    "ibmi",
+    "ibm i",
+    "as400",
+    "iseries",
+    "member",
+    "lock",
+    "source member",
+    "seu",
+    "code for ibm i"
+  ],
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "license": "MIT",
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionDependencies": [
+    "halcyontechltd.code-for-ibmi"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ibmi-member-lock.show-log",
+        "title": "Show Log",
+        "category": "IBM i Member Lock"
+      },
+      {
+        "command": "ibmi-member-lock.install",
+        "title": "Install or Update the Lock Manager on IBM i",
+        "category": "IBM i Member Lock"
+      },
+      {
+        "command": "ibmi-member-lock.start",
+        "title": "Start the Lock Manager",
+        "category": "IBM i Member Lock"
+      },
+      {
+        "command": "ibmi-member-lock.stop",
+        "title": "Stop the Lock Manager",
+        "category": "IBM i Member Lock"
+      }
+    ],
+    "configuration": {
+      "title": "IBM i Member Lock",
+      "properties": {
+        "ibmi-member-lock.library": {
+          "type": "string",
+          "default": "MBRLOCK",
+          "description": "Library of the lock manager's objects on the IBM i (data queues LOCKREQ and LOCKRSP, table MBRLOCKS, program LOCKMGR)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "lint": "eslint src --max-warnings 0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.11",
+    "@types/vscode": "~1.90.0",
+    "@typescript-eslint/eslint-plugin": "^8.31.1",
+    "@typescript-eslint/parser": "^8.31.1",
+    "eslint": "^9.25.1",
+    "typescript": "^5.8.3"
+  }
+}

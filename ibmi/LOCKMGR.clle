@@ -1,0 +1,469 @@
+/*-------------------------------------------------------------------*/
+/* LOCKMGR - Source member lock manager (prototype)                  */
+/*                                                                   */
+/* Parameter: the library with the lock manager's objects (the data  */
+/* queues LOCKREQ and LOCKRSP and the table MBRLOCKS), e.g.          */
+/*   SBMJOB CMD(CALL PGM(MBRLOCK/LOCKMGR) PARM('MBRLOCK'))           */
+/*          JOB(LOCKMGR)                                             */
+/* Below, <lib> is that library.                                     */
+/*                                                                   */
+/* Requests: data queue <lib>/LOCKREQ, 128 bytes, fixed positions    */
+/*     1-10  Command: LOCK UNLOCK SAVEBEGIN SAVEEND HEARTBEAT STOP    */
+/*    11-26  Request id (key of the reply)                           */
+/*    27-42  Session id (one per VS Code window)                     */
+/*    43-52  Library  53-62 File  63-72 Member  73-82 User           */
+/*                                                                   */
+/* Replies: keyed data queue <lib>/LOCKRSP (key = request id)        */
+/*     1-10  Status: OK BUSY LOST ERROR                              */
+/*    11-128 Text                                                    */
+/* HEARTBEAT replies OK and, as its text, how many members the       */
+/* session holds in the table (5 digits). STOP has no reply.         */
+/*                                                                   */
+/* BUSY says "Locked by USER since HH:MM UTC": the client shows it   */
+/* in its own time zone.                                             */
+/*                                                                   */
+/* Data area <lib>/LOCKMGR: held *EXCL while running (one lock       */
+/* manager per library). Created at start if missing.                */
+/*                                                                   */
+/* Table <lib>/MBRLOCKS: one row per locked member.                  */
+/* STATE: L = locked, S = saving (lock released for a moment).       */
+/* A session with no HEARTBEAT for 150 s loses its locks.            */
+/*                                                                   */
+/* This job holds every lock: if it ends, the system releases them   */
+/* all.                                                              */
+/*                                                                   */
+/* To compile, <lib> must be in the library list (DCLF MBRLOCKS):    */
+/*   ADDLIBLE MBRLOCK                                                */
+/*   CRTBNDCL PGM(MBRLOCK/LOCKMGR) SRCFILE(MBRLOCK/QCLSRC)           */
+/*-------------------------------------------------------------------*/
+             PGM        PARM(&LIBPARM)
+
+             DCLF       FILE(MBRLOCKS)
+
+             DCL        VAR(&LIBPARM) TYPE(*CHAR) LEN(10)
+             DCL        VAR(&DTAQLIB) TYPE(*CHAR) LEN(10)
+             DCL        VAR(&TABLE) TYPE(*CHAR) LEN(21)
+             DCL        VAR(&REQQ) TYPE(*CHAR) LEN(10) VALUE('LOCKREQ')
+             DCL        VAR(&RSPQ) TYPE(*CHAR) LEN(10) VALUE('LOCKRSP')
+             DCL        VAR(&REQ) TYPE(*CHAR) LEN(128)
+             DCL        VAR(&REQLEN) TYPE(*DEC) LEN(5 0)
+             DCL        VAR(&WAIT) TYPE(*DEC) LEN(5 0) VALUE(10)
+             DCL        VAR(&RSP) TYPE(*CHAR) LEN(128)
+             DCL        VAR(&RSPLEN) TYPE(*DEC) LEN(5 0) VALUE(128)
+             DCL        VAR(&KEYLEN) TYPE(*DEC) LEN(3 0) VALUE(16)
+
+             DCL        VAR(&CMD) TYPE(*CHAR) LEN(10)
+             DCL        VAR(&REQID) TYPE(*CHAR) LEN(16)
+             DCL        VAR(&SESS) TYPE(*CHAR) LEN(16)
+             DCL        VAR(&LIB) TYPE(*CHAR) LEN(10)
+             DCL        VAR(&FILE) TYPE(*CHAR) LEN(10)
+             DCL        VAR(&MBR) TYPE(*CHAR) LEN(10)
+             DCL        VAR(&USER) TYPE(*CHAR) LEN(10)
+             DCL        VAR(&STATUS) TYPE(*CHAR) LEN(10)
+             DCL        VAR(&TEXT) TYPE(*CHAR) LEN(118)
+
+             DCL        VAR(&RUN) TYPE(*LGL) VALUE('1')
+             DCL        VAR(&FOUND) TYPE(*LGL)
+             DCL        VAR(&EOF) TYPE(*LGL)
+             DCL        VAR(&OK) TYPE(*LGL)
+             DCL        VAR(&ALCWAIT) TYPE(*DEC) LEN(5 0) VALUE(0)
+             DCL        VAR(&MSGID) TYPE(*CHAR) LEN(7)
+             DCL        VAR(&COUNT) TYPE(*DEC) LEN(5 0)
+             DCL        VAR(&COUNTA) TYPE(*CHAR) LEN(5)
+
+             DCL        VAR(&Q) TYPE(*CHAR) LEN(1) VALUE('''')
+             DCL        VAR(&SQL) TYPE(*CHAR) LEN(1000)
+             DCL        VAR(&WHERE) TYPE(*CHAR) LEN(256)
+             DCL        VAR(&QRYSLT) TYPE(*CHAR) LEN(256)
+             DCL        VAR(&LOGTXT) TYPE(*CHAR) LEN(256)
+
+             DCL        VAR(&TIME) TYPE(*CHAR) LEN(9)
+             DCL        VAR(&HH) TYPE(*DEC) LEN(2 0)
+             DCL        VAR(&MI) TYPE(*DEC) LEN(2 0)
+             DCL        VAR(&SS) TYPE(*DEC) LEN(2 0)
+             DCL        VAR(&NOW) TYPE(*DEC) LEN(5 0)
+             DCL        VAR(&LASTCHK) TYPE(*DEC) LEN(5 0) VALUE(-100)
+
+/* The library comes as the parameter: every object is in it */
+             CHGVAR     VAR(&DTAQLIB) VALUE(&LIBPARM)
+             CHGVAR     VAR(&TABLE) VALUE(&DTAQLIB *TCAT '/MBRLOCKS')
+
+/* Only one lock manager per library: it holds data area LOCKMGR     */
+/* *EXCL while it runs (the extension also checks this lock to know  */
+/* whether it is running). A second one ends at once.                */
+             CHKOBJ     OBJ(&DTAQLIB/LOCKMGR) OBJTYPE(*DTAARA)
+             MONMSG     MSGID(CPF9801) EXEC(CRTDTAARA +
+                          DTAARA(&DTAQLIB/LOCKMGR) TYPE(*CHAR) LEN(1) +
+                          TEXT('Held by the running lock manager'))
+             ALCOBJ     OBJ((&DTAQLIB/LOCKMGR *DTAARA *EXCL)) WAIT(0)
+             MONMSG     MSGID(CPF1002) EXEC(DO)
+               CHGVAR     VAR(&LOGTXT) VALUE('LOCKMGR is already +
+                            running for library ' *CAT &DTAQLIB)
+               CALLSUBR   SUBR(LOG)
+               RETURN
+             ENDDO
+
+/* At start there are no locks: empty the table and the queues */
+             CHGVAR     VAR(&SQL) VALUE('DELETE FROM ' *CAT &TABLE)
+             CALLSUBR   SUBR(EXECSQL)
+             CALL       PGM(QCLRDTAQ) PARM(&REQQ &DTAQLIB)
+             CALL       PGM(QCLRDTAQ) PARM(&RSPQ &DTAQLIB)
+             CHGVAR     VAR(&LOGTXT) VALUE('LOCKMGR started')
+             CALLSUBR   SUBR(LOG)
+
+/* Main loop: wait for requests (10 s) and check heartbeats */
+             DOWHILE    COND(&RUN)
+               CHGVAR     VAR(&REQ) VALUE(' ')
+               CALL       PGM(QRCVDTAQ) PARM(&REQQ &DTAQLIB &REQLEN +
+                            &REQ &WAIT)
+               IF         COND(&REQLEN *GT 0) THEN(CALLSUBR +
+                            SUBR(PROCESS))
+               CALLSUBR   SUBR(EXPIRE)
+             ENDDO
+
+             CHGVAR     VAR(&LOGTXT) VALUE('LOCKMGR ended')
+             CALLSUBR   SUBR(LOG)
+             RETURN
+
+/*-------------------------------------------------------------------*/
+/* PROCESS: read a request and dispatch it                           */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(PROCESS)
+               CHGVAR     VAR(&CMD) VALUE(%SST(&REQ 1 10))
+               CHGVAR     VAR(&REQID) VALUE(%SST(&REQ 11 16))
+               CHGVAR     VAR(&SESS) VALUE(%SST(&REQ 27 16))
+               CHGVAR     VAR(&LIB) VALUE(%SST(&REQ 43 10))
+               CHGVAR     VAR(&FILE) VALUE(%SST(&REQ 53 10))
+               CHGVAR     VAR(&MBR) VALUE(%SST(&REQ 63 10))
+               CHGVAR     VAR(&USER) VALUE(%SST(&REQ 73 10))
+               CHGVAR     VAR(&STATUS) VALUE('OK')
+               CHGVAR     VAR(&TEXT) VALUE(' ')
+
+               IF         COND(&CMD *NE 'HEARTBEAT') THEN(DO)
+                 CHGVAR     VAR(&LOGTXT) VALUE(&CMD *TCAT ' ' *CAT +
+                              &LIB *TCAT '/' *CAT &FILE *TCAT '(' +
+                              *CAT &MBR *TCAT ') session=' *CAT +
+                              &SESS *TCAT ' user=' *CAT &USER)
+                 CALLSUBR   SUBR(LOG)
+               ENDDO
+
+/* An apostrophe would break the SQL statements: reject the request */
+               IF         COND(%SCAN(&Q &REQ) *GT 0) THEN(DO)
+                 CHGVAR     VAR(&STATUS) VALUE('ERROR')
+                 CHGVAR     VAR(&TEXT) VALUE('Invalid request')
+                 CALLSUBR   SUBR(REPLY)
+                 RTNSUBR
+               ENDDO
+
+               SELECT
+               WHEN       COND(&CMD *EQ 'LOCK') THEN(CALLSUBR +
+                            SUBR(DOLOCK))
+               WHEN       COND(&CMD *EQ 'UNLOCK') THEN(CALLSUBR +
+                            SUBR(DOUNLOCK))
+               WHEN       COND(&CMD *EQ 'SAVEBEGIN') THEN(CALLSUBR +
+                            SUBR(DOSAVEBEG))
+               WHEN       COND(&CMD *EQ 'SAVEEND') THEN(CALLSUBR +
+                            SUBR(DOSAVEEND))
+               WHEN       COND(&CMD *EQ 'HEARTBEAT') THEN(CALLSUBR +
+                            SUBR(DOBEAT))
+               WHEN       COND(&CMD *EQ 'STOP') THEN(CHGVAR +
+                            VAR(&RUN) VALUE('0'))
+               OTHERWISE  CMD(DO)
+                 CHGVAR     VAR(&STATUS) VALUE('ERROR')
+                 CHGVAR     VAR(&TEXT) VALUE('Unknown command')
+                 CALLSUBR   SUBR(REPLY)
+               ENDDO
+               ENDSELECT
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* DOLOCK: lock a member for a session                               */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(DOLOCK)
+               CALLSUBR   SUBR(FINDMBR)
+               IF         COND(&FOUND) THEN(DO)
+/* Already in the table: ALCOBJ would succeed again in this job,     */
+/* so the table decides                                              */
+                 IF         COND(&SESSIONID *EQ &SESS) THEN(DO)
+                   CHGVAR     VAR(&TEXT) VALUE('Already locked by +
+                                this session')
+                 ENDDO
+                 ELSE       CMD(DO)
+                   CHGVAR     VAR(&STATUS) VALUE('BUSY')
+                   CHGVAR     VAR(&TEXT) VALUE('Locked by ' *CAT +
+                                &USERNAME *TCAT ' since ' *CAT +
+                                &SINCETXT *CAT ' UTC')
+                 ENDDO
+                 CALLSUBR   SUBR(REPLY)
+                 RTNSUBR
+               ENDDO
+
+               CHGVAR     VAR(&ALCWAIT) VALUE(0)
+               CALLSUBR   SUBR(ALLOC)
+               IF         COND(&OK) THEN(DO)
+                 CHGVAR     VAR(&SQL) VALUE('INSERT INTO ' *CAT +
+                              &TABLE *TCAT ' (SESSIONID, MBRLIB, +
+                              MBRFILE, MBRNAME, USERNAME, SINCETXT) +
+                              VALUES(' *CAT &Q *CAT &SESS *TCAT &Q +
+                              *CAT ', ' *CAT &Q *CAT &LIB *TCAT &Q +
+                              *CAT ', ' *CAT &Q *CAT &FILE *TCAT &Q +
+                              *CAT ', ' *CAT &Q *CAT &MBR *TCAT &Q +
+                              *CAT ', ' *CAT &Q *CAT &USER *TCAT &Q +
+                              *CAT ', VARCHAR_FORMAT(CURRENT +
+                              TIMESTAMP - CURRENT TIMEZONE, +
+                              ''HH24:MI''))')
+                 CALLSUBR   SUBR(EXECSQL)
+               ENDDO
+               CALLSUBR   SUBR(REPLY)
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* DOUNLOCK: release a member (only if this session holds it)        */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(DOUNLOCK)
+               CALLSUBR   SUBR(FINDMBR)
+               IF         COND(&FOUND *AND (&SESSIONID *EQ &SESS)) +
+                            THEN(DO)
+                 IF         COND(&STATE *EQ 'L') THEN(DO)
+                   DLCOBJ     OBJ((&LIB/&FILE *FILE *EXCLRD &MBR))
+                   MONMSG     MSGID(CPF0000)
+                 ENDDO
+                 CALLSUBR   SUBR(BLDWHERE)
+                 CHGVAR     VAR(&SQL) VALUE('DELETE FROM ' *CAT +
+                              &TABLE *TCAT &WHERE)
+                 CALLSUBR   SUBR(EXECSQL)
+               ENDDO
+               CALLSUBR   SUBR(REPLY)
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* DOSAVEBEG: release the lock for a moment so the member can be     */
+/* saved                                                             */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(DOSAVEBEG)
+               CALLSUBR   SUBR(FINDMBR)
+               IF         COND(&FOUND *AND (&SESSIONID *EQ &SESS) +
+                            *AND (&STATE *EQ 'L')) THEN(DO)
+                 DLCOBJ     OBJ((&LIB/&FILE *FILE *EXCLRD &MBR))
+                 MONMSG     MSGID(CPF0000)
+                 CALLSUBR   SUBR(BLDWHERE)
+                 CHGVAR     VAR(&SQL) VALUE('UPDATE ' *CAT &TABLE +
+                              *TCAT ' SET STATE = ''S''' *CAT &WHERE)
+                 CALLSUBR   SUBR(EXECSQL)
+               ENDDO
+               CALLSUBR   SUBR(REPLY)
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* DOSAVEEND: take the lock again after the save                     */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(DOSAVEEND)
+               CALLSUBR   SUBR(FINDMBR)
+               IF         COND(&FOUND *AND (&SESSIONID *EQ &SESS) +
+                            *AND (&STATE *EQ 'S')) THEN(DO)
+                 CHGVAR     VAR(&ALCWAIT) VALUE(3)
+                 CALLSUBR   SUBR(ALLOC)
+                 CHGVAR     VAR(&ALCWAIT) VALUE(0)
+                 CALLSUBR   SUBR(BLDWHERE)
+                 IF         COND(&OK) THEN(DO)
+                   CHGVAR     VAR(&SQL) VALUE('UPDATE ' *CAT &TABLE +
+                                *TCAT ' SET STATE = ''L'', LASTBEAT = +
+                                CURRENT TIMESTAMP' *CAT &WHERE)
+                 ENDDO
+                 ELSE       CMD(DO)
+/* Someone took it while it was being saved: the lock is lost */
+                   CHGVAR     VAR(&STATUS) VALUE('LOST')
+                   CHGVAR     VAR(&TEXT) VALUE('Lock lost. ' *CAT +
+                                &TEXT)
+                   CHGVAR     VAR(&SQL) VALUE('DELETE FROM ' *CAT +
+                                &TABLE *TCAT &WHERE)
+                 ENDDO
+                 CALLSUBR   SUBR(EXECSQL)
+               ENDDO
+               CALLSUBR   SUBR(REPLY)
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* DOBEAT: a session's heartbeat. Replies how many members it holds, */
+/* so the client notices if it lost any (e.g. after a network cut)   */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(DOBEAT)
+               CHGVAR     VAR(&SQL) VALUE('UPDATE ' *CAT &TABLE +
+                            *TCAT ' SET LASTBEAT = CURRENT TIMESTAMP +
+                            WHERE SESSIONID = ' *CAT &Q *CAT &SESS +
+                            *TCAT &Q)
+               CALLSUBR   SUBR(EXECSQL)
+
+               CHGVAR     VAR(&COUNT) VALUE(0)
+               CHGVAR     VAR(&QRYSLT) VALUE('SESSIONID *EQ "' *CAT +
+                            &SESS *TCAT '"')
+               OVRDBF     FILE(MBRLOCKS) TOFILE(&DTAQLIB/MBRLOCKS) +
+                            SHARE(*YES)
+               OPNQRYF    FILE((&DTAQLIB/MBRLOCKS)) QRYSLT(&QRYSLT)
+               CHGVAR     VAR(&EOF) VALUE('0')
+               DOWHILE    COND(*NOT &EOF)
+                 RCVF
+                 MONMSG     MSGID(CPF0864) EXEC(CHGVAR VAR(&EOF) +
+                              VALUE('1'))
+                 IF         COND(*NOT &EOF) THEN(CHGVAR VAR(&COUNT) +
+                              VALUE(&COUNT + 1))
+               ENDDO
+               CLOSE
+               MONMSG     MSGID(CPF0000)
+               CLOF       OPNID(MBRLOCKS)
+               MONMSG     MSGID(CPF0000)
+               DLTOVR     FILE(MBRLOCKS)
+               MONMSG     MSGID(CPF0000)
+
+               CHGVAR     VAR(&COUNTA) VALUE(&COUNT)
+               CHGVAR     VAR(&TEXT) VALUE(&COUNTA)
+               CALLSUBR   SUBR(REPLY)
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* EXPIRE: every 30 s, release sessions with no heartbeat for 150 s  */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(EXPIRE)
+               RTVSYSVAL  SYSVAL(QTIME) RTNVAR(&TIME)
+               CHGVAR     VAR(&HH) VALUE(%SST(&TIME 1 2))
+               CHGVAR     VAR(&MI) VALUE(%SST(&TIME 3 2))
+               CHGVAR     VAR(&SS) VALUE(%SST(&TIME 5 2))
+               CHGVAR     VAR(&NOW) VALUE((&HH * 3600) + (&MI * 60) +
+                            + &SS)
+/* Past midnight */
+               IF         COND(&NOW *LT &LASTCHK) THEN(CHGVAR +
+                            VAR(&LASTCHK) VALUE(-100))
+               IF         COND((&NOW - &LASTCHK) *LT 30) THEN(RTNSUBR)
+               CHGVAR     VAR(&LASTCHK) VALUE(&NOW)
+
+               CHGVAR     VAR(&SQL) VALUE('UPDATE ' *CAT &TABLE +
+                            *TCAT ' SET EXPIRED = ''Y'' WHERE +
+                            LASTBEAT < CURRENT TIMESTAMP - 150 +
+                            SECONDS')
+               CALLSUBR   SUBR(EXECSQL)
+
+               OVRDBF     FILE(MBRLOCKS) TOFILE(&DTAQLIB/MBRLOCKS) +
+                            SHARE(*YES)
+               OPNQRYF    FILE((&DTAQLIB/MBRLOCKS)) QRYSLT('EXPIRED +
+                            *EQ "Y"')
+               CHGVAR     VAR(&EOF) VALUE('0')
+               DOWHILE    COND(*NOT &EOF)
+                 RCVF
+                 MONMSG     MSGID(CPF0864) EXEC(CHGVAR VAR(&EOF) +
+                              VALUE('1'))
+                 IF         COND(*NOT &EOF) THEN(DO)
+                   IF         COND(&STATE *EQ 'L') THEN(DO)
+                     DLCOBJ     OBJ((&MBRLIB/&MBRFILE *FILE *EXCLRD +
+                                  &MBRNAME))
+                     MONMSG     MSGID(CPF0000)
+                   ENDDO
+                   CHGVAR     VAR(&LOGTXT) VALUE('No heartbeat, +
+                                releasing ' *CAT &MBRLIB *TCAT '/' +
+                                *CAT &MBRFILE *TCAT '(' *CAT +
+                                &MBRNAME *TCAT ') session=' *CAT +
+                                &SESSIONID)
+                   CALLSUBR   SUBR(LOG)
+                 ENDDO
+               ENDDO
+               CLOSE
+               MONMSG     MSGID(CPF0000)
+               CLOF       OPNID(MBRLOCKS)
+               MONMSG     MSGID(CPF0000)
+               DLTOVR     FILE(MBRLOCKS)
+               MONMSG     MSGID(CPF0000)
+
+               CHGVAR     VAR(&SQL) VALUE('DELETE FROM ' *CAT &TABLE +
+                            *TCAT ' WHERE EXPIRED = ''Y''')
+               CALLSUBR   SUBR(EXECSQL)
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* FINDMBR: look the member up in the table. Sets &FOUND and, when   */
+/* found, the row's fields (&SESSIONID, &STATE, &USERNAME...)        */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(FINDMBR)
+               CHGVAR     VAR(&FOUND) VALUE('0')
+               CHGVAR     VAR(&QRYSLT) VALUE('MBRLIB *EQ "' *CAT &LIB +
+                            *TCAT '" *AND MBRFILE *EQ "' *CAT &FILE +
+                            *TCAT '" *AND MBRNAME *EQ "' *CAT &MBR +
+                            *TCAT '"')
+               OVRDBF     FILE(MBRLOCKS) TOFILE(&DTAQLIB/MBRLOCKS) +
+                            SHARE(*YES)
+               OPNQRYF    FILE((&DTAQLIB/MBRLOCKS)) QRYSLT(&QRYSLT)
+               CHGVAR     VAR(&EOF) VALUE('0')
+               RCVF
+               MONMSG     MSGID(CPF0864) EXEC(CHGVAR VAR(&EOF) +
+                            VALUE('1'))
+               IF         COND(*NOT &EOF) THEN(CHGVAR VAR(&FOUND) +
+                            VALUE('1'))
+               CLOSE
+               MONMSG     MSGID(CPF0000)
+               CLOF       OPNID(MBRLOCKS)
+               MONMSG     MSGID(CPF0000)
+               DLTOVR     FILE(MBRLOCKS)
+               MONMSG     MSGID(CPF0000)
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* ALLOC: ALCOBJ *EXCLRD on the member. Sets &OK and, if it fails,   */
+/* &STATUS and &TEXT                                                 */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(ALLOC)
+               CHGVAR     VAR(&OK) VALUE('1')
+               ALCOBJ     OBJ((&LIB/&FILE *FILE *EXCLRD &MBR)) +
+                            WAIT(&ALCWAIT)
+               MONMSG     MSGID(CPF0000) EXEC(DO)
+                 CHGVAR     VAR(&OK) VALUE('0')
+                 RCVMSG     MSGTYPE(*EXCP) RMV(*YES) MSGID(&MSGID)
+                 IF         COND(&MSGID *EQ 'CPF1002') THEN(DO)
+                   CHGVAR     VAR(&STATUS) VALUE('BUSY')
+                   CHGVAR     VAR(&TEXT) VALUE('In use by another job +
+                                (SEU, RDi or another program)')
+                 ENDDO
+                 ELSE       CMD(DO)
+                   CHGVAR     VAR(&STATUS) VALUE('ERROR')
+                   CHGVAR     VAR(&TEXT) VALUE('Could not lock: ' +
+                                *CAT &MSGID)
+                 ENDDO
+               ENDDO
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* BLDWHERE: SQL WHERE clause for the request's member               */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(BLDWHERE)
+               CHGVAR     VAR(&WHERE) VALUE(' WHERE MBRLIB = ' *CAT &Q +
+                            *CAT &LIB *TCAT &Q *CAT ' AND MBRFILE = ' +
+                            *CAT &Q *CAT &FILE *TCAT &Q *CAT ' AND +
+                            MBRNAME = ' *CAT &Q *CAT &MBR *TCAT &Q)
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* REPLY: send the reply, keyed by the request id                    */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(REPLY)
+               CHGVAR     VAR(&RSP) VALUE(&STATUS *CAT &TEXT)
+               CALL       PGM(QSNDDTAQ) PARM(&RSPQ &DTAQLIB &RSPLEN +
+                            &RSP &KEYLEN &REQID)
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* EXECSQL: run &SQL; if it fails, write it to the job log           */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(EXECSQL)
+               RUNSQL     SQL(&SQL) COMMIT(*NONE) NAMING(*SYS)
+               MONMSG     MSGID(SQL0000) EXEC(DO)
+                 CHGVAR     VAR(&LOGTXT) VALUE('SQL error: ' *CAT &SQL)
+                 CALLSUBR   SUBR(LOG)
+               ENDDO
+             ENDSUBR
+
+/*-------------------------------------------------------------------*/
+/* LOG: informational message in the job log                         */
+/*-------------------------------------------------------------------*/
+             SUBR       SUBR(LOG)
+               SNDPGMMSG  MSG(&LOGTXT) TOPGMQ(*SAME) MSGTYPE(*INFO)
+               MONMSG     MSGID(CPF0000)
+             ENDSUBR
+
+             ENDPGM

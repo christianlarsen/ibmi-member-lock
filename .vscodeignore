@@ -1,0 +1,12 @@
+.vscode/**
+src/**
+.gitignore
+**/tsconfig.json
+**/eslint.config.mjs
+**/*.map
+**/*.ts
+docs-private/**
+.claude/**
+.github/**
+node_modules/**
+assets/*.svg

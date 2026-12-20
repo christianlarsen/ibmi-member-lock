@@ -1,0 +1,10 @@
+node_modules
+out
+.DS_Store
+*.vsix
+
+# Created by another VS Code extension (app modernization), not part of this project
+.github/modernize/
+
+# Personal notes and test scripts: never pushed
+docs-private/
